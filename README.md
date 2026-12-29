@@ -92,4 +92,4 @@ blood test  jfp/ jfp_sensor/ agent_demo/ jfp_ipc/
 
 ## License
 
-MIT License — Copyright (c) 2026 Jarosław Kuchta (ECO TECH Victoria Ltd). See [LICENSE](LICENSE).
+MIT License — Copyright (c) 2026 Jarosław Kuchta. See [LICENSE](LICENSE).
