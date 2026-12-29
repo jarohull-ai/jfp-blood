@@ -1,0 +1,115 @@
+namespace jfp_ipc.e2e
+
+/// End-to-end harness:
+/// args: <socket_path> <issuer_pubkey_hex> <lease_sig_hex>
+/// Runs `agent_demo.read_workspace_note()` (in `caps: []`) against the live
+/// Rust `jfp-audit-daemon` (audited Ed25519 + O_APPEND/fsync hash-chain log).
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, jfp.Denied } {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: e2e <socket_path> <pubkey_hex> <sig_hex>")
+            return 2u8
+        }
+        let sock: str = args[0].clone()
+        let pk: Vec<u8> = std.enc.hex_decode_vec(args[1])?
+        let sig: Vec<u8> = std.enc.hex_decode_vec(args[2])?
+
+        let lease: jfp.Lease = jfp.Lease {
+            id: "lease-e2e-1",
+            issuer: "rust-authority",
+            subject: "agent_demo",
+            scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+            expires_at_ns: 1_000_000_000u64,
+            sig,
+        }
+
+        // 1. Live Ed25519 verification + append-only Rust sink + caps:[] agent
+        provide {
+            std.sys.Clock.Fixed,
+            jfp_ipc.UnixCrypto(sock.clone()),
+            jfp_ipc.UnixAuditSink(sock.clone()),
+            jfp.Gate.Live(pk.clone()),
+            std.sys.MemFs,
+            jfp.Fs.OverStd(lease.clone()),
+        } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.write_text("/work/note.txt", "hello-from-blood-via-rust-sink")?
+
+            let text1: str = agent_demo.read_workspace_note()?
+            if text1 != "hello-from-blood-via-rust-sink" {
+                std.sys.Stdio.eprintln("unexpected read_1")
+                return 3u8
+            }
+            // Second read -> must advance seq to 2 on the Rust daemon
+            let _ = agent_demo.read_workspace_note()?
+
+            // Out-of-scope must fail closed without appending
+            let oos_ok: bool = {
+                let _ = jfp.Fs.read_text("/etc/shadow")?
+                false
+            } catch {
+                jfp.Denied { reason: .OutOfScope, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            if !oos_ok {
+                std.sys.Stdio.eprintln("expected OutOfScope")
+                return 4u8
+            }
+        }
+
+        // 2. Forged signature must be rejected by Rust ed25519-dalek
+        let bad_sig: Vec<u8> = Vec.filled(64u64, 0u8)
+        let bad_lease: jfp.Lease = jfp.Lease {
+            id: lease.id.clone(),
+            issuer: lease.issuer.clone(),
+            subject: lease.subject.clone(),
+            scope: lease.scope.clone(),
+            expires_at_ns: lease.expires_at_ns,
+            sig: bad_sig,
+        }
+        provide {
+            std.sys.Clock.Fixed,
+            jfp_ipc.UnixCrypto(sock.clone()),
+            jfp_ipc.UnixAuditSink(sock.clone()),
+            jfp.Gate.Live(pk.clone()),
+        } {
+            let bad_rejected: bool = {
+                let _ = jfp.Gate.authorize(bad_lease, .FsRead, "/work/note.txt")?
+                false
+            } catch {
+                jfp.Denied { reason: .InvalidSignature, .. } => true,
+                jfp.Denied { .. } => false,
+            }
+            if !bad_rejected {
+                std.sys.Stdio.eprintln("expected InvalidSignature")
+                return 5u8
+            }
+        }
+
+        // 3. Dead socket -> fail closed with SinkUnavailable
+        provide {
+            std.sys.Clock.Fixed,
+            jfp_ipc.UnixCrypto(sock.clone()),
+            jfp_ipc.UnixAuditSink("/tmp/jfp-nonexistent-daemon.sock"),
+            jfp.Gate.Live(move pk),
+        } {
+            let down_rejected: bool = {
+                let _ = jfp.Gate.authorize(lease, .FsRead, "/work/note.txt")?
+                false
+            } catch {
+                jfp.Denied { reason: .SinkUnavailable, .. } => true,
+                jfp.Denied { .. } => false,
+            }
+            if !down_rejected {
+                std.sys.Stdio.eprintln("expected SinkUnavailable")
+                return 6u8
+            }
+        }
+
+        std.sys.Stdio.write_out(std.bytes.of_str("E2E_OK\n"))?
+        0u8
+    }
+}

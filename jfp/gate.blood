@@ -1,0 +1,185 @@
+namespace jfp
+
+/// Rejects empty paths, NUL bytes, relative paths, and `.` / `..` segments.
+pub fn is_safe_abs_path(path: str) -> bool {
+    if path.is_empty() || path.byte(0) != '/' {
+        return false
+    }
+    let n: u64 = path.len()
+    for i in 0..n {
+        if path.byte(i) == 0 {
+            return false
+        }
+    }
+    let parts: Vec<str> = path.split("/")
+    for seg in parts {
+        if seg == ".." || seg == "." {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether `resource` is permitted under a typed `Scope`.
+/// Enforces path boundary so prefix `/work` permits `/work` and `/work/a.txt`,
+/// but rejects `/work2/a.txt` and `/work/../etc/passwd`.
+pub fn check_scope(scope: Scope, action: Action, resource: str) -> Result<(), DenyReason> {
+    if scope.action != action {
+        return .Err(.OutOfScope)
+    }
+    if !is_safe_abs_path(scope.path_prefix) || !is_safe_abs_path(resource) {
+        return .Err(.PathTraversal)
+    }
+    let prefix: str = scope.path_prefix
+    if resource == prefix {
+        return .Ok(())
+    }
+    if prefix == "/" {
+        return .Ok(())
+    }
+    let plen: u64 = prefix.len()
+    if resource.len() > plen && resource.starts_with(prefix) && resource.byte(plen) == '/' {
+        return .Ok(())
+    }
+    .Err(.OutOfScope)
+}
+
+/// Deterministic authorization check (pure core reusable in tests and `Gate.Live`).
+pub fn authorize_with(
+    issuer_pubkey: [u8],
+    lease: Lease,
+    action: Action,
+    resource: str,
+) -> Receipt needs { std.sys.Clock, AuditSink, Crypto } fails { Denied } {
+    let payload: Vec<u8> = lease_signing_bytes(lease)
+    if !Crypto.verify_sig(issuer_pubkey, payload, lease.sig) {
+        fail Denied { reason: .InvalidSignature, action, resource: resource.clone() }
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= lease.expires_at_ns {
+        fail Denied { reason: .Expired, action, resource: resource.clone() }
+    }
+    match check_scope(lease.scope, action, resource) {
+        .Ok(_) => {}
+        .Err(reason) => fail Denied { reason, action, resource: resource.clone() },
+    }
+    let rec: AuditRecord = AuditSink.append(lease.id, action, resource, now_ns)?
+    Receipt {
+        seq: rec.seq,
+        lease_id: lease.id.clone(),
+        action,
+        resource: resource.clone(),
+        at_ns: now_ns,
+        entry_hash: rec.entry_hash,
+    }
+}
+
+/// Live gate bound to a trusted issuer public key.
+pub layer Gate.Live(move issuer_pubkey: Vec<u8>): Gate needs { std.sys.Clock, AuditSink, Crypto } {
+    fn authorize(
+        lease: Lease,
+        action: Action,
+        resource: str,
+    ) -> Receipt fails { Denied } {
+        authorize_with(issuer_pubkey, lease, action, resource)?
+    }
+}
+
+priv const MAX_READ_BYTES: u64 = 16_777_216
+
+/// Enforces canonical scope + strict no-symlink policy before `Gate.authorize`.
+/// 1. Validates syntactic scope first (blocks `..`, NUL, relative paths).
+/// 2. Rejects a symlink at `path` directly via `lstat`.
+/// 3. Resolves both `lease.scope.path_prefix` and `path` to canonical paths
+///    and checks scope on the canonical paths.
+/// 4. Rejects any symlink traversal inside the allowed directory (even when
+///    the target stays inside `canon_prefix`) by comparing `canon_path` to
+///    `canon_prefix + relative_suffix`.
+priv fn verify_canonical_no_symlink(
+    lease: Lease,
+    action: Action,
+    path: str,
+) needs { std.sys.Fs } fails { Denied } {
+    match check_scope(lease.scope, action, path) {
+        .Ok(_) => {}
+        .Err(reason) => fail Denied { reason, action, resource: path.clone() },
+    }
+
+    let is_leaf_symlink: bool = {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        st.kind is std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_leaf_symlink {
+        fail Denied { reason: .SymlinkRejected, action, resource: path.clone() }
+    }
+
+    let canon_prefix: str = std.sys.Fs.resolve(lease.scope.path_prefix) catch {
+        std.sys.IoError { .. } => fail Denied {
+            reason: .OutOfScope,
+            action,
+            resource: path.clone(),
+        },
+    }
+    let canon_path: str = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => fail Denied {
+            reason: .OutOfScope,
+            action,
+            resource: path.clone(),
+        },
+    }
+
+    let canon_scope: Scope = Scope { action: lease.scope.action, path_prefix: canon_prefix.clone() }
+    match check_scope(canon_scope, action, canon_path) {
+        .Ok(_) => {}
+        .Err(reason) => fail Denied { reason, action, resource: path.clone() },
+    }
+
+    // Strict no-symlink policy: even a symlink pointing inside `canon_prefix`
+    // alters the resolved path relative to `canon_prefix + suffix`.
+    let raw_prefix: str = lease.scope.path_prefix
+    let expected_canon: str = if path == raw_prefix {
+        canon_prefix
+    } else if raw_prefix == "/" {
+        let s: str = canon_prefix.clone()
+        s.push(path)
+        s
+    } else {
+        let suffix: str = path[raw_prefix.len()..path.len()]
+        let s: str = canon_prefix.clone()
+        s.push(suffix)
+        s
+    }
+    if canon_path != expected_canon {
+        fail Denied { reason: .SymlinkRejected, action, resource: path.clone() }
+    }
+}
+
+/// Bridges the narrow `jfp.Fs` service onto an enclosing `std.sys.Fs` while
+/// enforcing canonical no-symlink checks, `Gate.authorize`, and `O_NOFOLLOW`
+/// reads (`read_regular_bounded_nofollow`) on every operation.
+pub layer Fs.OverStd(move lease: Lease): Fs needs { std.sys.Fs, Gate } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed, Denied } {
+        verify_canonical_no_symlink(lease, .FsRead, path)?
+        let _ = Gate.authorize(lease, .FsRead, path)?
+        let b: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_READ_BYTES) catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => {
+                fail Denied { reason: .SymlinkRejected, action: .FsRead, resource: path.clone() }
+            }
+            std.sys.IoError { kind: .Invalid, .. } => {
+                fail Denied { reason: .SymlinkRejected, action: .FsRead, resource: path.clone() }
+            }
+            std.sys.IoError { kind, path: err_path } => {
+                fail std.sys.IoError { kind, path: err_path }
+            }
+        }
+        std.bytes.Bytes.into_str(move b)?
+    }
+
+    fn write_text(path: str, content: str) fails { std.sys.IoError, Denied } {
+        verify_canonical_no_symlink(lease, .FsWrite, path)?
+        let _ = Gate.authorize(lease, .FsWrite, path)?
+        std.sys.write_text(path, content)?
+    }
+}

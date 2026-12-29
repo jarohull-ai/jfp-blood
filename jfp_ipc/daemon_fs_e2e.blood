@@ -1,0 +1,94 @@
+namespace jfp_ipc.daemon_fs_e2e
+
+/// Live real-FS E2E harness for `jfp_ipc.DaemonFs` backed by Rust `openat2`:
+/// args: <socket_path> <expires_at_ns> <valid_sig_hex> <expired_sig_hex>
+/// Neither `agent_demo` (`caps: []`) nor `DaemonFs` touches `std.sys.Fs` directly.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, jfp.Denied, std.Overflow } {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 4 {
+            std.sys.Stdio.eprintln("usage: daemon-fs-e2e <sock> <expires_at_ns> <valid_sig_hex> <expired_sig_hex>")
+            return 2u8
+        }
+        let sock: str = args[0].clone()
+        let exp_ns: u64 = std.num.parse_u64(args[1])?
+        let valid_sig: Vec<u8> = std.enc.hex_decode_vec(args[2])?
+        let expired_sig: Vec<u8> = std.enc.hex_decode_vec(args[3])?
+
+        let valid_lease: jfp.Lease = jfp.Lease {
+            id: "lease-daemon-fs",
+            issuer: "rust-authority",
+            subject: "agent_demo",
+            scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+            expires_at_ns: exp_ns,
+            sig: valid_sig,
+        }
+
+        // 1. Valid read via `caps:[]` agent_demo.read_workspace_note() -> openat2 in Rust daemon
+        provide { jfp_ipc.DaemonFs(sock.clone(), move valid_lease) } {
+            let text: str = agent_demo.read_workspace_note()?
+            if text != "hello-via-openat2" {
+                std.sys.Stdio.eprintln("unexpected note content: ${text}")
+                return 3u8
+            }
+
+            // 2. Leaf symlink pointing outside root -> SymlinkRejected
+            let leaf_rejected: bool = {
+                let _ = jfp.Fs.read_text("/work/escape.txt")?
+                false
+            } catch {
+                jfp.Denied { reason: .SymlinkRejected, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            if !leaf_rejected {
+                std.sys.Stdio.eprintln("expected leaf symlink rejection")
+                return 4u8
+            }
+
+            // 3. Intermediate directory symlink pointing outside root -> SymlinkRejected
+            let dir_rejected: bool = {
+                let _ = jfp.Fs.read_text("/work/sub/secret.txt")?
+                false
+            } catch {
+                jfp.Denied { reason: .SymlinkRejected, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            if !dir_rejected {
+                std.sys.Stdio.eprintln("expected intermediate dir symlink rejection")
+                return 5u8
+            }
+        }
+
+        // 4. Expired lease -> rejected by daemon's own clock with Denied(.Expired)
+        let expired_lease: jfp.Lease = jfp.Lease {
+            id: "lease-daemon-fs-exp",
+            issuer: "rust-authority",
+            subject: "agent_demo",
+            scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+            expires_at_ns: 1u64,
+            sig: expired_sig,
+        }
+        provide { jfp_ipc.DaemonFs(move sock, move expired_lease) } {
+            let exp_rejected: bool = {
+                let _ = agent_demo.read_workspace_note()?
+                false
+            } catch {
+                jfp.Denied { reason: .Expired, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            if !exp_rejected {
+                std.sys.Stdio.eprintln("expected Expired rejection")
+                return 6u8
+            }
+        }
+
+        std.sys.Stdio.write_out(std.bytes.of_str("DAEMON_FS_E2E_OK\n"))?
+        0u8
+    }
+}

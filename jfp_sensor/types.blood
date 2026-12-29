@@ -1,0 +1,164 @@
+namespace jfp_sensor
+
+/// Typed perception event covering all 13 JFP-Sensor-Interface gestures/labels
+/// (7 static MediaPipe hand poses, 4 directional hand gestures, motion wave,
+/// person detection) plus motion and extensible labels — never raw pixels.
+@derive(Eq)
+pub enum AtomKind {
+    // 7 static hand poses (mediapipe-hands@v1)
+    OpenPalm,
+    ClosedFist,
+    ThumbsUp,
+    ThumbsDown,
+    PointingUp,
+    Victory,
+    FingerGun,
+    // 4 directional hand gestures (mediapipe-hands@v1)
+    SwipeLeft,
+    SwipeRight,
+    MoveUp,
+    MoveDown,
+    // Motion gesture & object/motion detections
+    Wave,
+    Person,
+    Motion,
+    Other(str),
+}
+
+/// Maps wire label strings from `JFP-Sensor-Interface` to typed `AtomKind`.
+pub fn kind_from_label(label: str) -> AtomKind {
+    match label {
+        "open_palm" => .OpenPalm,
+        "closed_fist" => .ClosedFist,
+        "thumbs_up" => .ThumbsUp,
+        "thumbs_down" => .ThumbsDown,
+        "pointing_up" => .PointingUp,
+        "victory" => .Victory,
+        "finger_gun" => .FingerGun,
+        "swipe_left" => .SwipeLeft,
+        "swipe_right" => .SwipeRight,
+        "move_up" => .MoveUp,
+        "move_down" => .MoveDown,
+        "wave" => .Wave,
+        "person" => .Person,
+        "motion" => .Motion,
+        _ => .Other(label.clone()),
+    }
+}
+
+pub fn kind_tag(k: AtomKind) -> str {
+    match k {
+        .OpenPalm => "open_palm",
+        .ClosedFist => "closed_fist",
+        .ThumbsUp => "thumbs_up",
+        .ThumbsDown => "thumbs_down",
+        .PointingUp => "pointing_up",
+        .Victory => "victory",
+        .FingerGun => "finger_gun",
+        .SwipeLeft => "swipe_left",
+        .SwipeRight => "swipe_right",
+        .MoveUp => "move_up",
+        .MoveDown => "move_down",
+        .Wave => "wave",
+        .Person => "person",
+        .Motion => "motion",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// Optional normalized bounding box in basis points (0..=10000).
+@derive(Copy, Eq)
+pub struct BBox {
+    pub x_bps: u16,
+    pub y_bps: u16,
+    pub w_bps: u16,
+    pub h_bps: u16,
+}
+
+/// Unverified wire-level atom received from `JFP-Sensor-Interface` (`/tmp/jfp-sensor.sock`).
+/// When `canonical_bytes` is non-empty (real wire JSON `[timestamp,payload,metadata]`),
+/// verification hashes and checks the Ed25519 signature over those exact bytes (zero float drift)
+/// AND checks `SHA-256(canonical_bytes) == atom_id`.
+@derive(Eq)
+pub struct RawAtom {
+    pub atom_id: [u8; 32],
+    pub camera_id: str,
+    pub kind: AtomKind,
+    /// Confidence in basis points: 0..=10000 (e.g. 8500 = 0.85).
+    pub confidence_bps: u16,
+    pub timestamp_ns: u64,
+    /// SHA-256 hash pointer of the discarded camera frame (proves provenance without pixels).
+    pub frame_hash: [u8; 32],
+    /// Ed25519 public key bytes (`auth.key_id`).
+    pub key_id: Vec<u8>,
+    /// Ed25519 signature bytes (`auth.signature`).
+    pub sig: Vec<u8>,
+    /// Exact canonical unsigned bytes (`[timestamp,payload,metadata]`) when parsed from wire JSON.
+    pub canonical_bytes: Vec<u8>,
+}
+
+/// Verified, confidence-gated perception atom.
+/// Private fields prevent callers outside `jfp_sensor` from forging a `VerifiedAtom`.
+@derive(Eq)
+pub struct VerifiedAtom {
+    priv camera_id: str,
+    priv kind: AtomKind,
+    priv confidence_bps: u16,
+    priv timestamp_ns: u64,
+    priv frame_hash: [u8; 32],
+}
+
+pub fn VerifiedAtom.camera_id(a: VerifiedAtom) -> str { a.camera_id.clone() }
+pub fn VerifiedAtom.kind(a: VerifiedAtom) -> AtomKind { a.kind.clone() }
+pub fn VerifiedAtom.confidence_bps(a: VerifiedAtom) -> u16 { a.confidence_bps }
+pub fn VerifiedAtom.timestamp_ns(a: VerifiedAtom) -> u64 { a.timestamp_ns }
+pub fn VerifiedAtom.frame_hash(a: VerifiedAtom) -> [u8; 32] { a.frame_hash }
+
+/// Internal constructor callable only inside `jfp_sensor` package.
+priv fn mint_verified(atom: RawAtom) -> VerifiedAtom {
+    VerifiedAtom {
+        camera_id: atom.camera_id.clone(),
+        kind: atom.kind.clone(),
+        confidence_bps: atom.confidence_bps,
+        timestamp_ns: atom.timestamp_ns,
+        frame_hash: atom.frame_hash,
+    }
+}
+
+/// Structured rejection reason for sensor atom verification.
+@derive(Copy, Eq, Hash, Show)
+pub enum RejectReason {
+    InvalidSignature,
+    AtomIdMismatch,
+    UntrustedKey,
+    InvalidConfidence,
+    StaleAtom,
+    LowConfidence,
+    MalformedWire,
+    SourceUnavailable,
+}
+
+@derive(Eq)
+pub struct SensorRejected {
+    pub reason: RejectReason,
+    pub camera_id: str,
+}
+
+/// Fallback canonical byte encoding for synthetic/unit-test atoms where `canonical_bytes` is empty.
+pub fn atom_signing_bytes(atom: RawAtom) -> Vec<u8> {
+    if !atom.canonical_bytes.is_empty() {
+        return atom.canonical_bytes.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("jfp.atom.v1|")
+    b.push_str(atom.camera_id)
+    b.push_byte('|')
+    b.push_str(kind_tag(atom.kind))
+    b.push_byte('|')
+    b.push_u64(atom.confidence_bps.to_u64())
+    b.push_byte('|')
+    b.push_u64(atom.timestamp_ns)
+    b.push_byte('|')
+    b.push_str(std.enc.hex_32(atom.frame_hash))
+    std.bytes.Bytes.into_vec(move b)
+}

@@ -1,0 +1,99 @@
+namespace jfp
+
+/// Typed operation permitted by a JFP lease.
+@derive(Copy, Eq, Hash, Show)
+pub enum Action {
+    FsRead,
+    FsWrite,
+    ProcessRun,
+}
+
+/// Strongly typed scope: operation plus normalized path prefix (never stringly-typed globs).
+@derive(Eq)
+pub struct Scope {
+    pub action: Action,
+    pub path_prefix: str,
+}
+
+/// Time-bounded, signed authorization lease issued by a principal.
+@derive(Eq)
+pub struct Lease {
+    pub id: str,
+    pub issuer: str,
+    pub subject: str,
+    pub scope: Scope,
+    pub expires_at_ns: u64,
+    pub sig: Vec<u8>,
+}
+
+/// Structured reason why a JFP gate denied an action (fail-closed).
+@derive(Copy, Eq, Hash, Show)
+pub enum DenyReason {
+    Expired,
+    OutOfScope,
+    PathTraversal,
+    SymlinkRejected,
+    InvalidSignature,
+    SinkUnavailable,
+}
+
+/// Error raised when `Gate.authorize` denies an action.
+@derive(Eq)
+pub struct Denied {
+    pub reason: DenyReason,
+    pub action: Action,
+    pub resource: str,
+}
+
+/// Record returned by `AuditSink.append`. Sequence number and hash chain are
+/// owned exclusively by the sink (callers cannot supply or fork them).
+@derive(Eq)
+pub struct AuditRecord {
+    pub seq: u64,
+    pub prev_hash: [u8; 32],
+    pub entry_hash: [u8; 32],
+}
+
+/// Proof of authorization returned by `Gate.authorize`.
+@derive(Eq)
+pub struct Receipt {
+    pub seq: u64,
+    pub lease_id: str,
+    pub action: Action,
+    pub resource: str,
+    pub at_ns: u64,
+    pub entry_hash: [u8; 32],
+}
+
+/// Non-throwing verdict representation for policy inspection.
+@derive(Eq)
+pub enum Verdict {
+    Allow(Receipt),
+    Deny(DenyReason),
+}
+
+/// Canonical byte encoding of a lease payload for signature verification.
+pub fn lease_signing_bytes(lease: Lease) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("jfp.lease.v1|")
+    b.push_str(lease.id)
+    b.push_byte('|')
+    b.push_str(lease.issuer)
+    b.push_byte('|')
+    b.push_str(lease.subject)
+    b.push_byte('|')
+    b.push_str(action_tag(lease.scope.action))
+    b.push_byte('|')
+    b.push_str(lease.scope.path_prefix)
+    b.push_byte('|')
+    b.push_u64(lease.expires_at_ns)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn action_tag(a: Action) -> str {
+    match a {
+        .FsRead => "fs.read",
+        .FsWrite => "fs.write",
+        .ProcessRun => "proc.run",
+    }
+}

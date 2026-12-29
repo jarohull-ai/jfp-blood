@@ -1,0 +1,9 @@
+Package {
+    name: "jfp_ipc"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "jfp" }
+        Dep { name: "jfp_sensor" }
+        Dep { name: "agent_demo" }
+    ]
+}

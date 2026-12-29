@@ -1,0 +1,157 @@
+namespace jfp.real_fs_tests
+
+priv fn make_lease(
+    pubkey: [u8],
+    id: str,
+    action: jfp.Action,
+    prefix: str,
+    expires_at_ns: u64,
+) -> jfp.Lease {
+    let unsigned: jfp.Lease = jfp.Lease {
+        id: id.clone(),
+        issuer: "real-fs-authority",
+        subject: "agent-real-fs",
+        scope: jfp.Scope { action, path_prefix: prefix.clone() },
+        expires_at_ns,
+        sig: [],
+    }
+    let sig: Vec<u8> = jfp.tests.test_sign(pubkey, jfp.lease_signing_bytes(unsigned))
+    jfp.Lease {
+        id: unsigned.id,
+        issuer: unsigned.issuer,
+        subject: unsigned.subject,
+        scope: unsigned.scope,
+        expires_at_ns: unsigned.expires_at_ns,
+        sig,
+    }
+}
+
+test "real_fs: gated jfp.Fs writes and reads file in allowed temp work dir" {
+    let pk: Vec<u8> = std.bytes.of_str("real-fs-pk-v1")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Test,
+        jfp.tests.TestCrypto,
+        jfp.tests.MemSink,
+        jfp.Gate.Live(pk.clone()),
+    } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("jfp_realfs_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let work_dir: str = td.join("work")?
+        std.sys.Fs.make_dir_all(work_dir)?
+        let file_path: str = std.path.join(work_dir, "hello.txt")
+
+        let write_lease: jfp.Lease = make_lease(pk, "lease-w1", .FsWrite, work_dir, 1_000_000_000u64)
+        provide { jfp.Fs.OverStd(move write_lease) } {
+            jfp.Fs.write_text(file_path, "real-fs-ok")?
+        }
+
+        let read_lease: jfp.Lease = make_lease(pk, "lease-r1", .FsRead, work_dir, 1_000_000_000u64)
+        provide { jfp.Fs.OverStd(move read_lease) } {
+            let content: str = jfp.Fs.read_text(file_path)?
+            assert content == "real-fs-ok"
+        }
+
+        assert jfp.tests.MemAuditControl.count() == 2
+        let r1: jfp.AuditRecord = jfp.tests.MemAuditControl.record_at(0)?
+        let r2: jfp.AuditRecord = jfp.tests.MemAuditControl.record_at(1)?
+        assert r1.seq == 1
+        assert r2.seq == 2
+        assert r2.prev_hash == r1.entry_hash
+    }
+}
+
+test "real_fs: gated jfp.Fs blocks symlink escape outside allowed work dir" {
+    let pk: Vec<u8> = std.bytes.of_str("real-fs-pk-v1")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Test,
+        jfp.tests.TestCrypto,
+        jfp.tests.MemSink,
+        jfp.Gate.Live(pk.clone()),
+    } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("jfp_symlink_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let work_dir: str = td.join("work")?
+        std.sys.Fs.make_dir_all(work_dir)?
+
+        let outside_secret: str = td.join("outside_secret.txt")?
+        std.sys.write_text(outside_secret, "TOP_SECRET_OUTSIDE")?
+
+        let link_path: str = std.path.join(work_dir, "escape.txt")
+        let cmd: std.sys.Command = std.sys.command("ln")
+        cmd.args = ["-s", outside_secret.clone(), link_path.clone()]
+        let _ = std.sys.Process.run(cmd)?
+
+        let read_lease: jfp.Lease = make_lease(pk, "lease-sym", .FsRead, work_dir, 1_000_000_000u64)
+        provide { jfp.Fs.OverStd(move read_lease) } {
+            let denied: bool = {
+                let leaked: str = jfp.Fs.read_text(link_path)?
+                let _ = leaked
+                false
+            } catch {
+                jfp.Denied { reason: .SymlinkRejected, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert denied
+        }
+        assert jfp.tests.MemAuditControl.count() == 0
+    }
+}
+
+test "real_fs: gated jfp.Fs rejects internal symlink pointing inside allowed work dir" {
+    let pk: Vec<u8> = std.bytes.of_str("real-fs-pk-v1")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Test,
+        jfp.tests.TestCrypto,
+        jfp.tests.MemSink,
+        jfp.Gate.Live(pk.clone()),
+    } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("jfp_intsym_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let work_dir: str = td.join("work")?
+        std.sys.Fs.make_dir_all(work_dir)?
+
+        let target_inside: str = std.path.join(work_dir, "real.txt")
+        std.sys.write_text(target_inside, "inside-content")?
+
+        let internal_link: str = std.path.join(work_dir, "alias.txt")
+        let cmd: std.sys.Command = std.sys.command("ln")
+        cmd.args = ["-s", target_inside.clone(), internal_link.clone()]
+        let _ = std.sys.Process.run(cmd)?
+
+        let read_lease: jfp.Lease = make_lease(pk, "lease-intsym", .FsRead, work_dir, 1_000_000_000u64)
+        provide { jfp.Fs.OverStd(move read_lease) } {
+            let denied: bool = {
+                let leaked: str = jfp.Fs.read_text(internal_link)?
+                let _ = leaked
+                false
+            } catch {
+                jfp.Denied { reason: .SymlinkRejected, .. } => true,
+                jfp.Denied { .. } => false,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert denied
+
+            // Regular file inside the same allowed directory must still succeed
+            let ok_text: str = jfp.Fs.read_text(target_inside)?
+            assert ok_text == "inside-content"
+        }
+        assert jfp.tests.MemAuditControl.count() == 1
+    }
+}

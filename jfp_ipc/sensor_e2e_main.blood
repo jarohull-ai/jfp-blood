@@ -1,0 +1,56 @@
+namespace jfp_ipc.sensor_e2e
+
+/// Live Blood <-> JFP-Sensor-Interface socket + Rust Ed25519 audit daemon E2E harness:
+/// args: <sensor_socket_path> <audit_socket_path> <pubkey_hex> <lease_sig_hex>
+/// Queries the REAL `JFP-Sensor-Interface` JSON wire protocol (`{"op":"latest",...}`)
+/// over `UnixSensorSource`, verifies `atom_id` (SHA-256) and Ed25519 signature over
+/// exact `[timestamp,payload,metadata]` bytes via Rust `ed25519-dalek`, runs
+/// `agent_demo.react_to_wave()` (`caps: []`), and persists the FS write audit entry.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, jfp.Denied, jfp_sensor.SensorRejected } {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 4 {
+            std.sys.Stdio.eprintln("usage: sensor-e2e <sensor_sock> <audit_sock> <pubkey_hex> <lease_sig_hex>")
+            return 2u8
+        }
+        let sensor_sock: str = args[0].clone()
+        let audit_sock: str = args[1].clone()
+        let pk: Vec<u8> = std.enc.hex_decode_vec(args[2])?
+        let lease_sig: Vec<u8> = std.enc.hex_decode_vec(args[3])?
+
+        let lease: jfp.Lease = jfp.Lease {
+            id: "lease-sensor-e2e",
+            issuer: "rust-authority",
+            subject: "agent_demo",
+            scope: jfp.Scope { action: .FsWrite, path_prefix: "/work" },
+            expires_at_ns: 1_000_000_000u64,
+            sig: lease_sig,
+        }
+
+        provide {
+            std.sys.Clock.Fixed,
+            jfp_ipc.UnixCrypto(audit_sock.clone()),
+            jfp_ipc.UnixAuditSink(audit_sock.clone()),
+            jfp.Gate.Live(pk.clone()),
+            std.sys.MemFs,
+            jfp.Fs.OverStd(move lease),
+            jfp_ipc.UnixSensorSource(move sensor_sock, 5u64),
+            jfp_sensor.Sensor.Verified(move pk),
+        } {
+            std.sys.Fs.make_dir_all("/work")?
+            let reacted: bool = agent_demo.react_to_wave()?
+            if !reacted {
+                std.sys.Stdio.eprintln("expected wave reaction")
+                return 3u8
+            }
+            let written: str = std.sys.Fs.read_text("/work/attention.txt")?
+            if written != "wave:cam-01:9200" {
+                std.sys.Stdio.eprintln("unexpected attention.txt: ${written}")
+                return 4u8
+            }
+        }
+
+        std.sys.Stdio.write_out(std.bytes.of_str("SENSOR_SOCKET_E2E_OK\n"))?
+        0u8
+    }
+}

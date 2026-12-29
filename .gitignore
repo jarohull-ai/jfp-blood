@@ -1,0 +1,8 @@
+.blood/
+.blood-db/
+rust-sink/target/
+jfp-e2e
+jfp-sensor-e2e
+jfp-daemon-fs-e2e
+*.sock
+*.log

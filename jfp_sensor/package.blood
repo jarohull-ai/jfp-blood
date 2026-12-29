@@ -1,0 +1,7 @@
+Package {
+    name: "jfp_sensor"
+    caps: []
+    test_caps: [.Clock]
+    deps: [Dep { name: "jfp" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

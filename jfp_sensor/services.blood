@@ -1,0 +1,12 @@
+namespace jfp_sensor
+
+/// Low-level untrusted source yielding raw wire atoms (e.g. from `/tmp/jfp-sensor.sock`).
+pub service RawSource {
+    fn fetch_recent() -> Vec<RawAtom> fails { SensorRejected };
+}
+
+/// Agent-facing perception service.
+/// Returns ONLY cryptographically verified, fresh, confidence-gated atoms — never pixels.
+pub service Sensor {
+    fn sense(min_confidence_bps: u16, max_age_ns: u64) -> Vec<VerifiedAtom> fails { SensorRejected };
+}

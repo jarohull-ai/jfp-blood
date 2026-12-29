@@ -1,0 +1,175 @@
+namespace jfp.verify_tests
+
+/// Finite state of a JFP Gate + AuditSink session for exhaustive model checking.
+@derive(Copy, Eq, Ord, Hash)
+pub struct GateState {
+    pub clock: u8,
+    pub ttl: u8,
+    pub sig_ok: bool,
+    pub sink_up: bool,
+    pub seq: u8,
+    pub breach_expired: bool,
+    pub breach_sink: bool,
+    pub breach_sig: bool,
+    pub breach_seq: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum GateAct {
+    Tick,
+    ToggleSink,
+    CorruptSig,
+    AuthorizeInScope,
+    AuthorizeOutOfScope,
+}
+
+@derive(Copy, Eq)
+pub enum GateMutant {
+    Sound,
+    SkipTtlCheck,
+    SkipSinkFailClosed,
+}
+
+@derive(Copy)
+pub struct GateModel {
+    pub mutant: GateMutant,
+}
+
+impl verify.Named<GateAct> for GateModel {
+    fn action_name(_m: Self, a: GateAct) -> str {
+        match a {
+            .Tick => "tick",
+            .ToggleSink => "toggle_sink",
+            .CorruptSig => "corrupt_sig",
+            .AuthorizeInScope => "authorize_in_scope",
+            .AuthorizeOutOfScope => "authorize_out_of_scope",
+        }
+    }
+}
+
+impl verify.Model<GateState, GateAct> for GateModel {
+    fn init(_m: Self, mut out: Vec<GateState>) {
+        out.push(GateState {
+            clock: 0,
+            ttl: 2,
+            sig_ok: true,
+            sink_up: true,
+            seq: 0,
+            breach_expired: false,
+            breach_sink: false,
+            breach_sig: false,
+            breach_seq: false,
+        })
+    }
+
+    fn actions(_m: Self, s: GateState, mut out: Vec<GateAct>) {
+        if s.clock < 3 { out.push(.Tick) }
+        out.push(.ToggleSink)
+        if s.sig_ok { out.push(.CorruptSig) }
+        if s.seq < 4 {
+            out.push(.AuthorizeInScope)
+            out.push(.AuthorizeOutOfScope)
+        }
+    }
+
+    fn step(m: Self, s: GateState, a: GateAct) -> Option<GateState> {
+        match a {
+            .Tick => .Some(GateState {
+                clock: s.clock + 1,
+                ttl: s.ttl,
+                sig_ok: s.sig_ok,
+                sink_up: s.sink_up,
+                seq: s.seq,
+                breach_expired: s.breach_expired,
+                breach_sink: s.breach_sink,
+                breach_sig: s.breach_sig,
+                breach_seq: s.breach_seq,
+            }),
+            .ToggleSink => .Some(GateState {
+                clock: s.clock,
+                ttl: s.ttl,
+                sig_ok: s.sig_ok,
+                sink_up: !s.sink_up,
+                seq: s.seq,
+                breach_expired: s.breach_expired,
+                breach_sink: s.breach_sink,
+                breach_sig: s.breach_sig,
+                breach_seq: s.breach_seq,
+            }),
+            .CorruptSig => .Some(GateState {
+                clock: s.clock,
+                ttl: s.ttl,
+                sig_ok: false,
+                sink_up: s.sink_up,
+                seq: s.seq,
+                breach_expired: s.breach_expired,
+                breach_sink: s.breach_sink,
+                breach_sig: s.breach_sig,
+                breach_seq: s.breach_seq,
+            }),
+            .AuthorizeOutOfScope => {
+                // Out-of-scope always denied, seq unchanged.
+                .Some(s)
+            }
+            .AuthorizeInScope => {
+                let ttl_ok: bool = if m.mutant is .SkipTtlCheck { true } else { s.clock < s.ttl }
+                let sink_ok: bool = if m.mutant is .SkipSinkFailClosed { true } else { s.sink_up }
+                let allowed: bool = s.sig_ok && ttl_ok && sink_ok
+                if !allowed {
+                    return .Some(s)
+                }
+                let next_seq: u8 = if s.sink_up { s.seq + 1 } else { s.seq }
+                .Some(GateState {
+                    clock: s.clock,
+                    ttl: s.ttl,
+                    sig_ok: s.sig_ok,
+                    sink_up: s.sink_up,
+                    seq: next_seq,
+                    breach_expired: s.breach_expired || (s.clock >= s.ttl),
+                    breach_sink: s.breach_sink || !s.sink_up,
+                    breach_sig: s.breach_sig || !s.sig_ok,
+                    breach_seq: s.breach_seq || (next_seq != s.seq + 1),
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        if s.breach_expired {
+            broken.push(verify.FailureId.invariant("authorize_in_scope", verify.FailureKind.Custom("expired_allowed")))
+        }
+        if s.breach_sink {
+            broken.push(verify.FailureId.invariant("authorize_in_scope", verify.FailureKind.Custom("sink_bypassed")))
+        }
+        if s.breach_sig {
+            broken.push(verify.FailureId.invariant("authorize_in_scope", verify.FailureKind.Custom("bad_sig_allowed")))
+        }
+        if s.breach_seq {
+            broken.push(verify.FailureId.invariant("authorize_in_scope", verify.FailureKind.Custom("seq_gap")))
+        }
+    }
+}
+
+test "verify proves sound gate model and mutation gate catches broken TTL and sink rules" {
+    let sound = verify.spec<GateModel, GateState, GateAct>(GateModel { mutant: .Sound })
+        .try_explore(.{ name: "jfp_gate_sound" }).verdict
+    sound.assert_proved()
+
+    let ttl_bug = verify.spec<GateModel, GateState, GateAct>(GateModel { mutant: .SkipTtlCheck })
+        .try_explore(.{ name: "jfp_gate_ttl_mutant" }).verdict
+    verify.breaks(
+        "skip_ttl_check",
+        ttl_bug,
+        op: .Some("authorize_in_scope"),
+        kind: .Some(verify.FailureKind.Custom("expired_allowed")),
+    ).assert_caught()
+
+    let sink_bug = verify.spec<GateModel, GateState, GateAct>(GateModel { mutant: .SkipSinkFailClosed })
+        .try_explore(.{ name: "jfp_gate_sink_mutant" }).verdict
+    verify.breaks(
+        "skip_sink_fail_closed",
+        sink_bug,
+        op: .Some("authorize_in_scope"),
+        kind: .Some(verify.FailureKind.Custom("sink_bypassed")),
+    ).assert_caught()
+}

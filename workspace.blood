@@ -1,0 +1,3 @@
+Workspace {
+    members: ["jfp", "jfp_sensor", "agent_demo", "jfp_ipc"]
+}

@@ -1,0 +1,42 @@
+namespace jfp_ipc
+
+priv const MAX_SENSOR_REPLY_BYTES: u64 = 262_144
+
+/// Connects to a live `JFP-Sensor-Interface` hub socket (default `/tmp/jfp-sensor.sock`
+/// or `$XDG_RUNTIME_DIR/jfp-sensor.sock`), sends the exact JSON `latest` query,
+/// and parses the returned `Atom` array while preserving raw canonical unsigned bytes
+/// for zero-drift `atom_id` + Ed25519 verification.
+pub layer UnixSensorSource(move socket_path: str, seconds: u64): jfp_sensor.RawSource
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs }
+{
+    fn fetch_recent() -> Vec<jfp_sensor.RawAtom> fails { jfp_sensor.SensorRejected } {
+        let req: str = "{\"op\":\"latest\",\"seconds\":${seconds},\"label\":null,\"camera\":null,\"min_confidence\":null}\n"
+        let reply_bytes: Vec<u8> = {
+            let fd: std.os.Fd = std.sys.Unix.connect(socket_path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Net.send(fd, std.bytes.of_str(req))?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            loop {
+                let remain: u64 = MAX_SENSOR_REPLY_BYTES - buf.len()
+                if remain == 0 {
+                    fail jfp_sensor.SensorRejected { reason: .MalformedWire, camera_id: "" }
+                }
+                let n: u64 = std.sys.Net.recv_upto(fd, mut buf, remain)?
+                if n == 0 {
+                    break
+                }
+                if buf.len() > 0 && buf.view_of()[buf.len() - 1] == '\n' {
+                    break
+                }
+            }
+            std.bytes.Bytes.into_vec(move buf)
+        } catch {
+            std.sys.IoError { .. } => fail jfp_sensor.SensorRejected {
+                reason: .SourceUnavailable,
+                camera_id: "",
+            },
+            _ => ?,
+        }
+        jfp_sensor.parse_latest_reply(reply_bytes)?
+    }
+}

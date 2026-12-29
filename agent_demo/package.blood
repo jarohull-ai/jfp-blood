@@ -1,0 +1,9 @@
+Package {
+    name: "agent_demo"
+    caps: []
+    test_caps: [.Clock, .Fs]
+    deps: [
+        Dep { name: "jfp" }
+        Dep { name: "jfp_sensor" }
+    ]
+}

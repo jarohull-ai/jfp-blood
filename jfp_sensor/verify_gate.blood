@@ -1,0 +1,101 @@
+namespace jfp_sensor
+
+pub const MAX_CONFIDENCE_BPS: u16 = 10_000u16
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Verifies a single raw atom against trusted key, `atom_id` SHA-256 (for wire atoms),
+/// Ed25519 signature, freshness, and confidence bounds.
+pub fn verify_atom(
+    trusted_pubkey: [u8],
+    now_ns: u64,
+    min_confidence_bps: u16,
+    max_age_ns: u64,
+    atom: RawAtom,
+) -> Result<VerifiedAtom, RejectReason> needs { jfp.Crypto } {
+    if atom.confidence_bps > MAX_CONFIDENCE_BPS {
+        return .Err(.InvalidConfidence)
+    }
+    if !bytes_eq(atom.key_id, trusted_pubkey) {
+        return .Err(.UntrustedKey)
+    }
+    let payload: Vec<u8> = atom_signing_bytes(atom)
+    if !atom.canonical_bytes.is_empty() {
+        let expected_id: [u8; 32] = jfp.Crypto.sha256(payload)
+        if !hash32_eq(atom.atom_id, expected_id) {
+            return .Err(.AtomIdMismatch)
+        }
+    }
+    if !jfp.Crypto.verify_sig(trusted_pubkey, payload, atom.sig) {
+        return .Err(.InvalidSignature)
+    }
+    if atom.timestamp_ns > 0 && (atom.timestamp_ns > now_ns || (now_ns - atom.timestamp_ns) > max_age_ns) {
+        return .Err(.StaleAtom)
+    }
+    if atom.confidence_bps < min_confidence_bps {
+        return .Err(.LowConfidence)
+    }
+    .Ok(mint_verified(atom))
+}
+
+/// Batch verification matching `jfp-sensor sense` semantics:
+/// - Fails closed on the WHOLE batch if ANY atom has a bad signature, `atom_id` mismatch,
+///   untrusted key, or out-of-range confidence (> 10000 bps).
+/// - Cleanly filters out valid-but-stale or valid-but-below-threshold atoms.
+pub fn verify_batch(
+    trusted_pubkey: [u8],
+    now_ns: u64,
+    min_confidence_bps: u16,
+    max_age_ns: u64,
+    batch: Vec<RawAtom>,
+) -> Vec<VerifiedAtom> needs { jfp.Crypto } fails { SensorRejected } {
+    let out: Vec<VerifiedAtom> = []
+    for atom in batch {
+        let res: Result<VerifiedAtom, RejectReason> = verify_atom(
+            trusted_pubkey,
+            now_ns,
+            min_confidence_bps,
+            max_age_ns,
+            atom,
+        )
+        match res {
+            .Ok(v) => out.push(v.clone()),
+            .Err(.StaleAtom) => {}
+            .Err(.LowConfidence) => {}
+            .Err(reason) => fail SensorRejected {
+                reason,
+                camera_id: atom.camera_id.clone(),
+            },
+        }
+    }
+    out
+}
+
+/// Verified sensor layer: fetches raw atoms, checks clock + `atom_id` + Ed25519 signature +
+/// confidence, and surfaces only `VerifiedAtom`s to the agent.
+pub layer Sensor.Verified(move trusted_pubkey: Vec<u8>): Sensor needs { RawSource, std.sys.Clock, jfp.Crypto } {
+    fn sense(min_confidence_bps: u16, max_age_ns: u64) -> Vec<VerifiedAtom> fails { SensorRejected } {
+        let raw: Vec<RawAtom> = RawSource.fetch_recent()?
+        let now_ns: u64 = std.sys.Clock.now()
+        verify_batch(trusted_pubkey, now_ns, min_confidence_bps, max_age_ns, raw)?
+    }
+}

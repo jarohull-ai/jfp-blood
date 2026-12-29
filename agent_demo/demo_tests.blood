@@ -1,0 +1,262 @@
+namespace agent_demo.tests
+
+/// Test-only crypto matching `jfp.tests.TestCrypto`.
+priv fn sign_test(pubkey: [u8], msg: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(pubkey)
+    b.push_bytes(msg)
+    let digest: [u8; 32] = std.crypto.sha256(b)
+    let out: Vec<u8> = []
+    for i in 0..32u64 { out.push(digest[i]) }
+    out
+}
+
+priv layer DemoCrypto: jfp.Crypto {
+    fn sha256(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
+    fn verify_sig(pubkey: [u8], msg: [u8], sig: [u8]) -> bool {
+        let exp: Vec<u8> = sign_test(pubkey, msg)
+        if sig.len() != exp.len() { return false }
+        for i in 0..sig.len() {
+            if sig[i] != exp[i] { return false }
+        }
+        true
+    }
+}
+
+@derive(Copy)
+priv struct DemoAuditState {
+    pub seq: u64,
+    pub tip: [u8; 32],
+}
+
+priv service DemoAuditControl {
+    fn seq() -> u64;
+}
+
+priv layer DemoSink: jfp.AuditSink, DemoAuditControl needs { jfp.Crypto } {
+    let st: Shared<Mutex<DemoAuditState>> = Shared.new_mutex<DemoAuditState>(
+        DemoAuditState { seq: 0, tip: [0u8; 32] }
+    )
+
+    fn append(
+        lease_id: str,
+        action: jfp.Action,
+        resource: str,
+        at_ns: u64,
+    ) -> jfp.AuditRecord fails { jfp.Denied } {
+        st.with_mutex { mut s =>
+            let next_seq: u64 = s.seq + 1
+            let prev: [u8; 32] = s.tip
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_u64_be(next_seq)
+            for i in 0..32u64 { b.push_byte(prev[i]) }
+            b.push_str(lease_id)
+            b.push_str(jfp.action_tag(action))
+            b.push_str(resource)
+            b.push_u64_be(at_ns)
+            let entry: [u8; 32] = jfp.Crypto.sha256(b)
+            s.seq = next_seq
+            s.tip = entry
+            jfp.AuditRecord { seq: next_seq, prev_hash: prev, entry_hash: entry }
+        }
+    }
+
+    fn seq() -> u64 {
+        st.with_mutex { mut s => s.seq }
+    }
+}
+
+test "caps:[] agent reads allowed file through jfp.Fs and fails closed after TTL" {
+    let pk: Vec<u8> = std.bytes.of_str("host-issuer-pk")
+    let unsigned: jfp.Lease = jfp.Lease {
+        id: "demo-lease-1",
+        issuer: "host",
+        subject: "agent_demo",
+        scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+        expires_at_ns: 1_000_000_000u64,
+        sig: [],
+    }
+    let sig: Vec<u8> = sign_test(pk, jfp.lease_signing_bytes(unsigned))
+    let lease: jfp.Lease = jfp.Lease {
+        id: unsigned.id,
+        issuer: unsigned.issuer,
+        subject: unsigned.subject,
+        scope: unsigned.scope,
+        expires_at_ns: unsigned.expires_at_ns,
+        sig,
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        DemoCrypto,
+        DemoSink,
+        jfp.Gate.Live(move pk),
+        std.sys.MemFs,
+        jfp.Fs.OverStd(move lease),
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/note.txt", "jfp-ok")?
+        let got: str = agent_demo.read_workspace_note()?
+        assert got == "jfp-ok"
+        assert DemoAuditControl.seq() == 1
+
+        // Advance clock past TTL -> agent_demo fails closed with Denied(.Expired)
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        let expired: bool = {
+            let _ = agent_demo.read_workspace_note()?
+            false
+        } catch {
+            jfp.Denied { reason: .Expired, .. } => true,
+            jfp.Denied { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert expired
+        assert DemoAuditControl.seq() == 1
+    }
+}
+
+priv layer DemoRawSource(move atoms: Vec<jfp_sensor.RawAtom>): jfp_sensor.RawSource {
+    fn fetch_recent() -> Vec<jfp_sensor.RawAtom> fails { jfp_sensor.SensorRejected } {
+        atoms.clone()
+    }
+}
+
+test "caps:[] agent reacts to verified Wave atom via jfp.Fs and ignores low-conf or forged atoms" {
+    let pk: Vec<u8> = std.bytes.of_str("sensor-host-pk")
+    let unsigned_lease: jfp.Lease = jfp.Lease {
+        id: "demo-write-lease",
+        issuer: "host",
+        subject: "agent_demo",
+        scope: jfp.Scope { action: .FsWrite, path_prefix: "/work" },
+        expires_at_ns: 20_000_000_000u64,
+        sig: [],
+    }
+    let lease: jfp.Lease = jfp.Lease {
+        id: unsigned_lease.id,
+        issuer: unsigned_lease.issuer,
+        subject: unsigned_lease.subject,
+        scope: unsigned_lease.scope,
+        expires_at_ns: unsigned_lease.expires_at_ns,
+        sig: sign_test(pk, jfp.lease_signing_bytes(unsigned_lease)),
+    }
+
+    // 1. Valid high-confidence Wave atom -> writes /work/attention.txt & appends audit seq=1
+    let raw_wave: jfp_sensor.RawAtom = jfp_sensor.RawAtom {
+        atom_id: [0u8; 32],
+        camera_id: "cam-01",
+        kind: .Wave,
+        confidence_bps: 8500u16,
+        timestamp_ns: 9_000_000_000u64,
+        frame_hash: [0x11u8; 32],
+        key_id: pk.clone(),
+        sig: [],
+        canonical_bytes: [],
+    }
+    let signed_wave: jfp_sensor.RawAtom = jfp_sensor.RawAtom {
+        atom_id: raw_wave.atom_id,
+        camera_id: raw_wave.camera_id,
+        kind: raw_wave.kind,
+        confidence_bps: raw_wave.confidence_bps,
+        timestamp_ns: raw_wave.timestamp_ns,
+        frame_hash: raw_wave.frame_hash,
+        key_id: raw_wave.key_id,
+        sig: sign_test(pk, jfp_sensor.atom_signing_bytes(raw_wave)),
+        canonical_bytes: raw_wave.canonical_bytes,
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        DemoCrypto,
+        DemoSink,
+        jfp.Gate.Live(pk.clone()),
+        std.sys.MemFs,
+        jfp.Fs.OverStd(lease.clone()),
+        DemoRawSource([move signed_wave]),
+        jfp_sensor.Sensor.Verified(pk.clone()),
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        let reacted: bool = agent_demo.react_to_wave()?
+        assert reacted
+        assert std.sys.Fs.read_text("/work/attention.txt")? == "wave:cam-01:8500"
+        assert DemoAuditControl.seq() == 1
+    }
+
+    // 2. Low-confidence Wave (4000 < 7000) -> no reaction, no FS write, seq stays 0
+    let raw_low: jfp_sensor.RawAtom = jfp_sensor.RawAtom {
+        atom_id: [0u8; 32],
+        camera_id: "cam-01",
+        kind: .Wave,
+        confidence_bps: 4000u16,
+        timestamp_ns: 9_000_000_000u64,
+        frame_hash: [0x22u8; 32],
+        key_id: pk.clone(),
+        sig: [],
+        canonical_bytes: [],
+    }
+    let signed_low: jfp_sensor.RawAtom = jfp_sensor.RawAtom {
+        atom_id: raw_low.atom_id,
+        camera_id: raw_low.camera_id,
+        kind: raw_low.kind,
+        confidence_bps: raw_low.confidence_bps,
+        timestamp_ns: raw_low.timestamp_ns,
+        frame_hash: raw_low.frame_hash,
+        key_id: raw_low.key_id,
+        sig: sign_test(pk, jfp_sensor.atom_signing_bytes(raw_low)),
+        canonical_bytes: raw_low.canonical_bytes,
+    }
+    provide {
+        std.sys.Clock.Test,
+        DemoCrypto,
+        DemoSink,
+        jfp.Gate.Live(pk.clone()),
+        std.sys.MemFs,
+        jfp.Fs.OverStd(lease.clone()),
+        DemoRawSource([move signed_low]),
+        jfp_sensor.Sensor.Verified(pk.clone()),
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        let reacted: bool = agent_demo.react_to_wave()?
+        assert !reacted
+        assert DemoAuditControl.seq() == 0
+    }
+
+    // 3. Forged signature on Wave atom -> fails closed with InvalidSignature
+    let forged_wave: jfp_sensor.RawAtom = jfp_sensor.RawAtom {
+        atom_id: [0u8; 32],
+        camera_id: "cam-01",
+        kind: .Wave,
+        confidence_bps: 9900u16,
+        timestamp_ns: 9_000_000_000u64,
+        frame_hash: [0x33u8; 32],
+        key_id: pk.clone(),
+        sig: [0u8, 0u8, 0u8],
+        canonical_bytes: [],
+    }
+    provide {
+        std.sys.Clock.Test,
+        DemoCrypto,
+        DemoSink,
+        jfp.Gate.Live(pk.clone()),
+        std.sys.MemFs,
+        jfp.Fs.OverStd(move lease),
+        DemoRawSource([move forged_wave]),
+        jfp_sensor.Sensor.Verified(move pk),
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        let rejected: bool = {
+            let _ = agent_demo.react_to_wave()?
+            false
+        } catch {
+            jfp_sensor.SensorRejected { reason: .InvalidSignature, .. } => true,
+            jfp_sensor.SensorRejected { .. } => false,
+            std.sys.IoError { .. } => false,
+            jfp.Denied { .. } => false,
+        }
+        assert rejected
+        assert DemoAuditControl.seq() == 0
+    }
+}

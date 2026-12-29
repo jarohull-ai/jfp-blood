@@ -1,0 +1,127 @@
+namespace jfp_sensor
+
+priv fn parse_hex32(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let raw: Vec<u8> = std.enc.hex_decode_vec(hex)?
+    if raw.len() != 32 {
+        fail std.Malformed { at: raw.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn confidence_to_bps(c: f64) -> Result<u16, RejectReason> {
+    if !(c >= 0.0 && c <= 1.0) {
+        return .Err(.InvalidConfidence)
+    }
+    let scaled: f64 = c * 10000.0 + 0.5
+    let bps: u64 = scaled.to_u64()
+    if bps > 10_000 {
+        return .Err(.InvalidConfidence)
+    }
+    .Ok(bps.to_u16())
+}
+
+/// Parses a single `JFP-Sensor-Interface` JSON `Atom` object into `RawAtom`,
+/// preserving the exact canonical unsigned bytes `[timestamp,payload,metadata]`
+/// with zero float re-serialization so `atom_id` and Ed25519 signatures match byte-for-byte.
+pub fn parse_wire_atom(atom_cur: std.json.Cursor) -> RawAtom fails { SensorRejected } {
+    {
+        let atom_id_hex: str = atom_cur.field("atom_id")?.as_str()?
+        let atom_id: [u8; 32] = parse_hex32(atom_id_hex)?
+
+        let ts_cur: std.json.Cursor = atom_cur.field("timestamp")?
+        let payload_cur: std.json.Cursor = atom_cur.field("payload")?
+        let meta_cur: std.json.Cursor = atom_cur.field("metadata")?
+        let auth_cur: std.json.Cursor = atom_cur.field("auth")?
+
+        let ts_raw: [u8] = ts_cur.raw()?
+        let payload_raw: [u8] = payload_cur.raw()?
+        let meta_raw: [u8] = meta_cur.raw()?
+
+        let canon: std.bytes.Bytes = std.bytes.Bytes.new()
+        canon.push_byte('[')
+        canon.push_bytes(ts_raw)
+        canon.push_byte(',')
+        canon.push_bytes(payload_raw)
+        canon.push_byte(',')
+        canon.push_bytes(meta_raw)
+        canon.push_byte(']')
+        let canonical_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move canon)
+
+        let conf_f64: f64 = meta_cur.field("confidence")?.as_f64()?
+        let confidence_bps: u16 = match confidence_to_bps(conf_f64) {
+            .Ok(v) => v,
+            .Err(r) => fail SensorRejected { reason: r, camera_id: "" },
+        }
+        let source_id: str = meta_cur.field("source_id")?.as_str()?
+
+        let p_kind: str = payload_cur.field("kind")?.as_str()?
+        let p_data: std.json.Cursor = payload_cur.field("data")?
+
+        let camera_id: str = if p_kind == "Vision" {
+            p_data.field("camera_id")?.as_str()?
+        } else {
+            source_id.clone()
+        }
+        let label: str = if p_kind == "Sonic" {
+            p_data.field("event_label")?.as_str()?
+        } else {
+            p_data.field("label")?.as_str()?
+        }
+        let frame_hash: [u8; 32] = if p_kind == "Vision" {
+            let fhex: str = p_data.field("frame_sha256")?.as_str()?
+            if fhex.len() == 64 {
+                parse_hex32(fhex)?
+            } else {
+                [0u8; 32]
+            }
+        } else {
+            [0u8; 32]
+        }
+
+        let key_id_hex: str = auth_cur.field("key_id")?.as_str()?
+        let sig_hex: str = auth_cur.field("signature")?.as_str()?
+        let key_id: Vec<u8> = std.enc.hex_decode_vec(key_id_hex)?
+        let sig: Vec<u8> = std.enc.hex_decode_vec(sig_hex)?
+
+        RawAtom {
+            atom_id,
+            camera_id,
+            kind: kind_from_label(label),
+            confidence_bps,
+            timestamp_ns: 0u64,
+            frame_hash,
+            key_id,
+            sig,
+            canonical_bytes,
+        }
+    } catch {
+        std.json.Bad { .. } => fail SensorRejected { reason: .MalformedWire, camera_id: "" },
+        std.Malformed { .. } => fail SensorRejected { reason: .MalformedWire, camera_id: "" },
+        _ => ?,
+    }
+}
+
+/// Parses a `{"ok":true,"atoms":[...]}` reply line from `/tmp/jfp-sensor.sock`.
+pub fn parse_latest_reply(json_bytes: [u8]) -> Vec<RawAtom> fails { SensorRejected } {
+    {
+        let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
+        let ok: bool = root.field("ok")?.as_bool()?
+        if !ok {
+            fail SensorRejected { reason: .SourceUnavailable, camera_id: "" }
+        }
+        let atoms_cur: std.json.Cursor = root.field("atoms")?
+        let out: Vec<RawAtom> = []
+        while atoms_cur.next_elem()? is .Some(elem) {
+            let atom: RawAtom = parse_wire_atom(elem)?
+            out.push(move atom)
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail SensorRejected { reason: .MalformedWire, camera_id: "" },
+        _ => ?,
+    }
+}

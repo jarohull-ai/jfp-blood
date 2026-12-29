@@ -1,0 +1,28 @@
+namespace agent_demo
+
+/// Agent code living in a `caps: []` package.
+/// It only declares `needs { jfp.Fs }` — never `std.sys.Fs`, `Clock`, `AuditSink`, or `Crypto`.
+pub fn read_workspace_note() -> str
+    needs { jfp.Fs }
+    fails { std.sys.IoError, std.Malformed, jfp.Denied }
+{
+    jfp.Fs.read_text("/work/note.txt")?
+}
+
+/// Privacy-by-design agent action (`caps: []`):
+/// Sees ONLY verified, confidence-gated perception atoms (`jfp_sensor.Sensor`)
+/// and writes ONLY through `jfp.Fs` — zero access to camera, pixels, or `std.sys.Fs`.
+pub fn react_to_wave() -> bool
+    needs { jfp_sensor.Sensor, jfp.Fs }
+    fails { jfp_sensor.SensorRejected, std.sys.IoError, jfp.Denied }
+{
+    let atoms: Vec<jfp_sensor.VerifiedAtom> = jfp_sensor.Sensor.sense(7000u16, 5_000_000_000u64)?
+    for a in atoms {
+        if a.kind() is .Wave {
+            let msg: str = "wave:${a.camera_id()}:${a.confidence_bps()}"
+            jfp.Fs.write_text("/work/attention.txt", msg)?
+            return true
+        }
+    }
+    false
+}

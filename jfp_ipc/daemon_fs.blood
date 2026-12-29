@@ -1,0 +1,121 @@
+namespace jfp_ipc
+
+priv const MAX_FS_REPLY_BYTES: u64 = 34_000_000
+
+priv fn fs_rpc_line(socket_path: str, req: str) -> str
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let fd: std.os.Fd = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(req))?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let remain: u64 = MAX_FS_REPLY_BYTES - buf.len()
+        if remain == 0 {
+            fail std.Malformed { at: buf.len() }
+        }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, remain)?
+        if n == 0 {
+            break
+        }
+        if buf.len() > 0 && buf.view_of()[buf.len() - 1] == '\n' {
+            break
+        }
+    }
+    let text: str = buf.to_str()?
+    text.trim()
+}
+
+priv fn map_daemon_err(code: str, action: jfp.Action, path: str) -> jfp.Denied {
+    let reason: jfp.DenyReason = match code {
+        "invalid_signature" => .InvalidSignature,
+        "expired" => .Expired,
+        "out_of_scope" => .OutOfScope,
+        "path_traversal" => .PathTraversal,
+        "symlink_rejected" => .SymlinkRejected,
+        _ => .SinkUnavailable,
+    }
+    jfp.Denied { reason, action, resource: path.clone() }
+}
+
+/// Filesystem capability layer backed by the external Rust `jfp-audit-daemon`
+/// (`serve-fs` with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` + `fstat`).
+/// Requires ZERO `std.sys.Fs` access in Blood: every operation is sent over the
+/// Unix socket with the signed `Lease`, and the Rust daemon enforces Ed25519,
+/// TTL (daemon clock), scope, `openat2`, and `O_APPEND`/`fsync` audit logging.
+pub layer DaemonFs(move socket_path: str, move lease: jfp.Lease): jfp.Fs
+    needs { std.sys.Unix, std.sys.Net }
+{
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed, jfp.Denied } {
+        let lease_hex: str = std.enc.hex_str(std.bytes.of_str(lease.id))
+        let issuer_hex: str = std.enc.hex_str(std.bytes.of_str(lease.issuer))
+        let subj_hex: str = std.enc.hex_str(std.bytes.of_str(lease.subject))
+        let scope_hex: str = std.enc.hex_str(std.bytes.of_str(lease.scope.path_prefix))
+        let sig_hex: str = std.enc.hex_str(lease.sig)
+        let path_hex: str = std.enc.hex_str(std.bytes.of_str(path))
+        let req: str = "FS_READ ${lease_hex} ${issuer_hex} ${subj_hex} ${scope_hex} ${lease.expires_at_ns} ${sig_hex} ${path_hex}\n"
+        let reply: str = fs_rpc_line(socket_path, req) catch {
+            std.sys.IoError { .. } => fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsRead,
+                resource: path.clone(),
+            },
+            std.Malformed { .. } => fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsRead,
+                resource: path.clone(),
+            },
+        }
+        let parts: Vec<str> = reply.split(" ")
+        if parts.len() == 2 && parts[0] == "ERR" {
+            if parts[1] == "not_found" {
+                fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+            }
+            fail map_daemon_err(parts[1], .FsRead, path)
+        }
+        if parts.len() != 4 || parts[0] != "OK" {
+            fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsRead,
+                resource: path.clone(),
+            }
+        }
+        let raw: Vec<u8> = std.enc.hex_decode_vec(parts[3])?
+        std.text.from_utf8(raw)?
+    }
+
+    fn write_text(path: str, content: str) fails { std.sys.IoError, jfp.Denied } {
+        let lease_hex: str = std.enc.hex_str(std.bytes.of_str(lease.id))
+        let issuer_hex: str = std.enc.hex_str(std.bytes.of_str(lease.issuer))
+        let subj_hex: str = std.enc.hex_str(std.bytes.of_str(lease.subject))
+        let scope_hex: str = std.enc.hex_str(std.bytes.of_str(lease.scope.path_prefix))
+        let sig_hex: str = std.enc.hex_str(lease.sig)
+        let path_hex: str = std.enc.hex_str(std.bytes.of_str(path))
+        let content_hex: str = std.enc.hex_str(std.bytes.of_str(content))
+        let req: str = "FS_WRITE ${lease_hex} ${issuer_hex} ${subj_hex} ${scope_hex} ${lease.expires_at_ns} ${sig_hex} ${path_hex} ${content_hex}\n"
+        let reply: str = fs_rpc_line(socket_path, req) catch {
+            std.sys.IoError { .. } => fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsWrite,
+                resource: path.clone(),
+            },
+            std.Malformed { .. } => fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsWrite,
+                resource: path.clone(),
+            },
+        }
+        let parts: Vec<str> = reply.split(" ")
+        if parts.len() == 2 && parts[0] == "ERR" {
+            fail map_daemon_err(parts[1], .FsWrite, path)
+        }
+        if parts.len() != 3 || parts[0] != "OK" {
+            fail jfp.Denied {
+                reason: .SinkUnavailable,
+                action: .FsWrite,
+                resource: path.clone(),
+            }
+        }
+    }
+}

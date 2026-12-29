@@ -1,0 +1,348 @@
+namespace jfp.tests
+
+/// Deterministic test crypto: SHA-256 via `std.crypto.sha256` (prototype only),
+/// and deterministic HMAC-like signature verification `sig == sha256(pubkey || msg)`
+/// so tests stay pure, fast, and independent of external keygen.
+pub fn test_sign(pubkey: [u8], msg: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(pubkey)
+    b.push_bytes(msg)
+    let digest: [u8; 32] = std.crypto.sha256(b)
+    let out: Vec<u8> = []
+    for i in 0..32u64 {
+        out.push(digest[i])
+    }
+    out
+}
+
+pub layer TestCrypto: jfp.Crypto {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        std.crypto.sha256(data)
+    }
+
+    fn verify_sig(pubkey: [u8], msg: [u8], sig: [u8]) -> bool {
+        let expected: Vec<u8> = test_sign(pubkey, msg)
+        if sig.len() != expected.len() {
+            return false
+        }
+        for i in 0..sig.len() {
+            if sig[i] != expected[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Sink that always fails (simulates unreachable/full external audit daemon).
+pub layer BrokenSink: jfp.AuditSink {
+    fn append(
+        _lease_id: str,
+        action: jfp.Action,
+        resource: str,
+        _at_ns: u64,
+    ) -> jfp.AuditRecord fails { jfp.Denied } {
+        fail jfp.Denied {
+            reason: .SinkUnavailable,
+            action,
+            resource: resource.clone(),
+        }
+    }
+}
+
+/// In-memory append-only sink owning `seq` and `tip_hash` internally.
+pub struct MemAuditState {
+    pub seq: u64,
+    pub tip_hash: [u8; 32],
+    pub records: Vec<jfp.AuditRecord>,
+}
+
+pub fn MemAuditState.new() -> MemAuditState {
+    MemAuditState {
+        seq: 0,
+        tip_hash: [0u8; 32],
+        records: [],
+    }
+}
+
+pub service MemAuditControl {
+    fn count() -> u64;
+    fn record_at(i: u64) -> jfp.AuditRecord fails { NotFound };
+}
+
+pub layer MemSink: jfp.AuditSink, MemAuditControl needs { jfp.Crypto } {
+    let state: Shared<Mutex<MemAuditState>> = Shared.new_mutex<MemAuditState>(MemAuditState.new())
+
+    fn append(
+        lease_id: str,
+        action: jfp.Action,
+        resource: str,
+        at_ns: u64,
+    ) -> jfp.AuditRecord fails { jfp.Denied } {
+        state.with_mutex { mut s =>
+            let next_seq: u64 = s.seq + 1
+            let prev: [u8; 32] = s.tip_hash
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_u64_be(next_seq)
+            for i in 0..32u64 {
+                b.push_byte(prev[i])
+            }
+            b.push_str(lease_id)
+            b.push_byte('|')
+            b.push_str(jfp.action_tag(action))
+            b.push_byte('|')
+            b.push_str(resource)
+            b.push_byte('|')
+            b.push_u64_be(at_ns)
+            let entry: [u8; 32] = jfp.Crypto.sha256(b)
+            let rec: jfp.AuditRecord = jfp.AuditRecord {
+                seq: next_seq,
+                prev_hash: prev,
+                entry_hash: entry,
+            }
+            s.seq = next_seq
+            s.tip_hash = entry
+            s.records.push(rec.clone())
+            rec
+        }
+    }
+
+    fn count() -> u64 {
+        state.with_mutex { mut s => s.records.len() }
+    }
+
+    fn record_at(i: u64) -> jfp.AuditRecord fails { NotFound } {
+        state.with_mutex { mut s => s.records.get(i)? }
+    }
+}
+
+priv fn make_signed_lease(
+    pubkey: [u8],
+    action: jfp.Action,
+    prefix: str,
+    expires_at_ns: u64,
+) -> jfp.Lease {
+    let unsigned: jfp.Lease = jfp.Lease {
+        id: "lease-1",
+        issuer: "jaro-policy",
+        subject: "agent-a",
+        scope: jfp.Scope { action, path_prefix: prefix.clone() },
+        expires_at_ns,
+        sig: [],
+    }
+    let sig: Vec<u8> = test_sign(pubkey, jfp.lease_signing_bytes(unsigned))
+    jfp.Lease {
+        id: unsigned.id,
+        issuer: unsigned.issuer,
+        subject: unsigned.subject,
+        scope: unsigned.scope,
+        expires_at_ns: unsigned.expires_at_ns,
+        sig,
+    }
+}
+
+/// Pure VM-friendly clock returning a constant nanosecond reading (no host mutex).
+pub layer ConstClock(now_ns: u64): std.sys.Clock {
+    fn now() -> u64 { now_ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Pure VM-friendly deterministic sink (no host mutex) for unit-testing Gate in VM.
+pub layer PureSink: jfp.AuditSink needs { jfp.Crypto } {
+    fn append(
+        lease_id: str,
+        action: jfp.Action,
+        resource: str,
+        at_ns: u64,
+    ) -> jfp.AuditRecord fails { jfp.Denied } {
+        let prev: [u8; 32] = [0u8; 32]
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_u64_be(1u64)
+        for i in 0..32u64 { b.push_byte(prev[i]) }
+        b.push_str(lease_id)
+        b.push_byte('|')
+        b.push_str(jfp.action_tag(action))
+        b.push_byte('|')
+        b.push_str(resource)
+        b.push_byte('|')
+        b.push_u64_be(at_ns)
+        let entry: [u8; 32] = jfp.Crypto.sha256(b)
+        jfp.AuditRecord { seq: 1u64, prev_hash: prev, entry_hash: entry }
+    }
+}
+
+test "scope enforces path boundary and blocks traversal" {
+    let scope: jfp.Scope = jfp.Scope { action: .FsRead, path_prefix: "/work" }
+    assert jfp.check_scope(scope, .FsRead, "/work") is .Ok(_)
+    assert jfp.check_scope(scope, .FsRead, "/work/a.txt") is .Ok(_)
+    assert jfp.check_scope(scope, .FsRead, "/work2/a.txt") is .Err(.OutOfScope)
+    assert jfp.check_scope(scope, .FsWrite, "/work/a.txt") is .Err(.OutOfScope)
+    assert jfp.check_scope(scope, .FsRead, "/work/../etc/passwd") is .Err(.PathTraversal)
+    assert jfp.check_scope(scope, .FsRead, "relative/a.txt") is .Err(.PathTraversal)
+}
+
+test "gate pure VM checks: valid, expired, out-of-scope, traversal, bad sig, broken sink" {
+    let pk: Vec<u8> = std.bytes.of_str("issuer-key-v1")
+    let lease: jfp.Lease = make_signed_lease(pk, .FsRead, "/work", 1_000u64)
+
+    // Valid lease before TTL -> Allow with Receipt
+    provide { ConstClock(500u64), TestCrypto, PureSink, jfp.Gate.Live(pk.clone()) } {
+        let r: jfp.Receipt = jfp.Gate.authorize(lease, .FsRead, "/work/a.txt")?
+        assert r.seq == 1
+        assert r.at_ns == 500
+        assert r.lease_id == "lease-1"
+
+        // Out-of-scope -> Denied(.OutOfScope)
+        let oos = try jfp.Gate.authorize(lease, .FsRead, "/etc/passwd")
+        assert match oos {
+            .Err(jfp.Denied { reason: .OutOfScope, .. }) => true,
+            _ => false,
+        }
+
+        // Path traversal -> Denied(.PathTraversal)
+        let trav = try jfp.Gate.authorize(lease, .FsRead, "/work/../etc/passwd")
+        assert match trav {
+            .Err(jfp.Denied { reason: .PathTraversal, .. }) => true,
+            _ => false,
+        }
+    }
+
+    // Expired lease (now == expires_at_ns) -> Denied(.Expired)
+    provide { ConstClock(1_000u64), TestCrypto, PureSink, jfp.Gate.Live(pk.clone()) } {
+        let exp = try jfp.Gate.authorize(lease, .FsRead, "/work/a.txt")
+        assert match exp {
+            .Err(jfp.Denied { reason: .Expired, .. }) => true,
+            _ => false,
+        }
+    }
+
+    // Broken sink -> fail closed (.SinkUnavailable)
+    provide { ConstClock(500u64), TestCrypto, BrokenSink, jfp.Gate.Live(pk.clone()) } {
+        let res = try jfp.Gate.authorize(lease, .FsRead, "/work/a.txt")
+        assert match res {
+            .Err(jfp.Denied { reason: .SinkUnavailable, .. }) => true,
+            _ => false,
+        }
+    }
+
+    // Forged signature -> fail closed (.InvalidSignature)
+    let bad_lease: jfp.Lease = jfp.Lease {
+        id: "lease-forged",
+        issuer: "jaro-policy",
+        subject: "agent-a",
+        scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+        expires_at_ns: 1_000u64,
+        sig: [0u8, 1u8, 2u8],
+    }
+    provide { ConstClock(500u64), TestCrypto, PureSink, jfp.Gate.Live(move pk) } {
+        let res = try jfp.Gate.authorize(bad_lease, .FsRead, "/work/a.txt")
+        assert match res {
+            .Err(jfp.Denied { reason: .InvalidSignature, .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "gate enforces signature, TTL, scope, sink fail-closed, and monotonic audit chain" {
+    let pk: Vec<u8> = std.bytes.of_str("issuer-key-v1")
+    let lease: jfp.Lease = make_signed_lease(pk, .FsRead, "/work", 1_000_000_000u64)
+
+    provide {
+        std.sys.Clock.Test,
+        TestCrypto,
+        MemSink,
+        jfp.Gate.Live(pk.clone()),
+        std.sys.MemFs,
+        jfp.Fs.OverStd(lease.clone()),
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.write_text("/work/hello.txt", "ok")?
+        std.sys.write_text("/etc/secret", "nope")?
+
+        // 1. Valid lease + in-scope path succeeds and creates seq=1
+        let text: str = jfp.Fs.read_text("/work/hello.txt")?
+        assert text == "ok"
+        assert MemAuditControl.count() == 1
+        let r1: jfp.AuditRecord = MemAuditControl.record_at(0)?
+        assert r1.seq == 1
+
+        // 2. Second authorized read advances seq=2 and chains prev_hash == r1.entry_hash
+        let _ = jfp.Fs.read_text("/work/hello.txt")?
+        assert MemAuditControl.count() == 2
+        let r2: jfp.AuditRecord = MemAuditControl.record_at(1)?
+        assert r2.seq == 2
+        assert r2.prev_hash == r1.entry_hash
+
+        // 3. Out-of-scope and traversal fail closed with exact DenyReason without appending
+        let oos_denied: bool = {
+            let _ = jfp.Fs.read_text("/etc/secret")?
+            false
+        } catch {
+            jfp.Denied { reason: .OutOfScope, .. } => true,
+            jfp.Denied { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert oos_denied
+
+        let trav_denied: bool = {
+            let _ = jfp.Fs.read_text("/work/../etc/secret")?
+            false
+        } catch {
+            jfp.Denied { reason: .PathTraversal, .. } => true,
+            jfp.Denied { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert trav_denied
+        assert MemAuditControl.count() == 2
+
+        // 4. Advance clock past TTL -> fails closed with Expired
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        let exp = try jfp.Gate.authorize(lease, .FsRead, "/work/hello.txt")
+        assert match exp {
+            .Err(jfp.Denied { reason: .Expired, .. }) => true,
+            _ => false,
+        }
+    }
+
+    // 5. Broken audit sink -> fail closed with SinkUnavailable
+    provide {
+        std.sys.Clock.Fixed,
+        TestCrypto,
+        BrokenSink,
+        jfp.Gate.Live(pk.clone()),
+    } {
+        let res = try jfp.Gate.authorize(lease, .FsRead, "/work/hello.txt")
+        assert match res {
+            .Err(jfp.Denied { reason: .SinkUnavailable, .. }) => true,
+            _ => false,
+        }
+    }
+
+    // 6. Forged signature -> fails closed with InvalidSignature
+    let bad_lease: jfp.Lease = jfp.Lease {
+        id: "lease-forged",
+        issuer: "jaro-policy",
+        subject: "agent-a",
+        scope: jfp.Scope { action: .FsRead, path_prefix: "/work" },
+        expires_at_ns: 1_000_000_000u64,
+        sig: [0u8, 1u8, 2u8],
+    }
+    provide {
+        std.sys.Clock.Fixed,
+        TestCrypto,
+        MemSink,
+        jfp.Gate.Live(move pk),
+    } {
+        let res = try jfp.Gate.authorize(bad_lease, .FsRead, "/work/hello.txt")
+        assert match res {
+            .Err(jfp.Denied { reason: .InvalidSignature, .. }) => true,
+            _ => false,
+        }
+        assert MemAuditControl.count() == 0
+    }
+}

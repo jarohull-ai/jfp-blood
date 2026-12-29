@@ -1,0 +1,40 @@
+namespace jfp
+
+/// Pluggable cryptographic backend.
+/// Keeps prototype `std.crypto` isolated behind a service boundary so production
+/// builds can swap in an audited Rust daemon or FFI verifier.
+pub service Crypto {
+    fn sha256(data: [u8]) -> [u8; 32];
+    fn verify_sig(pubkey: [u8], msg: [u8], sig: [u8]) -> bool;
+}
+
+/// Append-only audit sink owned outside the agent's writable boundary.
+/// The sink itself assigns `seq` and links `prev_hash` -> `entry_hash`;
+/// callers cannot pass or fork sequence numbers or previous hashes.
+pub service AuditSink {
+    fn append(
+        lease_id: str,
+        action: Action,
+        resource: str,
+        at_ns: u64,
+    ) -> AuditRecord fails { Denied };
+}
+
+/// Fail-closed authorization gate.
+/// Caller supplies the explicit `lease` (or a narrow capability wrapper holds it),
+/// and the gate validates signature, clock TTL, typed scope, and audit persistence.
+pub service Gate {
+    fn authorize(
+        lease: Lease,
+        action: Action,
+        resource: str,
+    ) -> Receipt fails { Denied };
+}
+
+/// Narrow, JFP-gated filesystem capability exposed to agents.
+/// Unlike overlaying `std.sys.Fs` with `..` (which would forward ~25+ unguarded
+/// methods like `open`/`remove_tree`), `jfp.Fs` exposes only explicitly gated ops.
+pub service Fs {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed, Denied };
+    fn write_text(path: str, content: str) fails { std.sys.IoError, Denied };
+}

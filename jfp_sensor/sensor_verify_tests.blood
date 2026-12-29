@@ -1,0 +1,183 @@
+namespace jfp_sensor.verify_tests
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct SensorState {
+    pub clock: u8,
+    pub atom_ts: u8,
+    pub max_age: u8,
+    pub conf: u8,
+    pub min_conf: u8,
+    pub sig_ok: bool,
+    pub key_ok: bool,
+    pub breach_sig: bool,
+    pub breach_conf: bool,
+    pub breach_stale: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum SensorAct {
+    Tick,
+    ToggleSig,
+    ToggleKey,
+    DropConf,
+    Sense,
+}
+
+@derive(Copy, Eq)
+pub enum SensorMutant {
+    Sound,
+    SkipSigCheck,
+    SkipConfidenceGate,
+}
+
+@derive(Copy)
+pub struct SensorModel {
+    pub mutant: SensorMutant,
+}
+
+impl verify.Named<SensorAct> for SensorModel {
+    fn action_name(_m: Self, a: SensorAct) -> str {
+        match a {
+            .Tick => "tick",
+            .ToggleSig => "toggle_sig",
+            .ToggleKey => "toggle_key",
+            .DropConf => "drop_conf",
+            .Sense => "sense",
+        }
+    }
+}
+
+impl verify.Model<SensorState, SensorAct> for SensorModel {
+    fn init(_m: Self, mut out: Vec<SensorState>) {
+        out.push(SensorState {
+            clock: 1,
+            atom_ts: 1,
+            max_age: 2,
+            conf: 8,
+            min_conf: 7,
+            sig_ok: true,
+            key_ok: true,
+            breach_sig: false,
+            breach_conf: false,
+            breach_stale: false,
+        })
+    }
+
+    fn actions(_m: Self, s: SensorState, mut out: Vec<SensorAct>) {
+        if s.clock < 4 { out.push(.Tick) }
+        out.push(.ToggleSig)
+        out.push(.ToggleKey)
+        if s.conf > 5 { out.push(.DropConf) }
+        out.push(.Sense)
+    }
+
+    fn step(m: Self, s: SensorState, a: SensorAct) -> Option<SensorState> {
+        match a {
+            .Tick => .Some(SensorState {
+                clock: s.clock + 1,
+                atom_ts: s.atom_ts,
+                max_age: s.max_age,
+                conf: s.conf,
+                min_conf: s.min_conf,
+                sig_ok: s.sig_ok,
+                key_ok: s.key_ok,
+                breach_sig: s.breach_sig,
+                breach_conf: s.breach_conf,
+                breach_stale: s.breach_stale,
+            }),
+            .ToggleSig => .Some(SensorState {
+                clock: s.clock,
+                atom_ts: s.atom_ts,
+                max_age: s.max_age,
+                conf: s.conf,
+                min_conf: s.min_conf,
+                sig_ok: !s.sig_ok,
+                key_ok: s.key_ok,
+                breach_sig: s.breach_sig,
+                breach_conf: s.breach_conf,
+                breach_stale: s.breach_stale,
+            }),
+            .ToggleKey => .Some(SensorState {
+                clock: s.clock,
+                atom_ts: s.atom_ts,
+                max_age: s.max_age,
+                conf: s.conf,
+                min_conf: s.min_conf,
+                sig_ok: s.sig_ok,
+                key_ok: !s.key_ok,
+                breach_sig: s.breach_sig,
+                breach_conf: s.breach_conf,
+                breach_stale: s.breach_stale,
+            }),
+            .DropConf => .Some(SensorState {
+                clock: s.clock,
+                atom_ts: s.atom_ts,
+                max_age: s.max_age,
+                conf: s.conf - 2,
+                min_conf: s.min_conf,
+                sig_ok: s.sig_ok,
+                key_ok: s.key_ok,
+                breach_sig: s.breach_sig,
+                breach_conf: s.breach_conf,
+                breach_stale: s.breach_stale,
+            }),
+            .Sense => {
+                let sig_pass: bool = if m.mutant is .SkipSigCheck { true } else { s.sig_ok && s.key_ok }
+                let conf_pass: bool = if m.mutant is .SkipConfidenceGate { true } else { s.conf >= s.min_conf }
+                let fresh_pass: bool = s.clock >= s.atom_ts && (s.clock - s.atom_ts) <= s.max_age
+                let emitted: bool = sig_pass && conf_pass && fresh_pass
+                if !emitted {
+                    return .Some(s)
+                }
+                .Some(SensorState {
+                    clock: s.clock,
+                    atom_ts: s.atom_ts,
+                    max_age: s.max_age,
+                    conf: s.conf,
+                    min_conf: s.min_conf,
+                    sig_ok: s.sig_ok,
+                    key_ok: s.key_ok,
+                    breach_sig: s.breach_sig || !s.sig_ok || !s.key_ok,
+                    breach_conf: s.breach_conf || (s.conf < s.min_conf),
+                    breach_stale: s.breach_stale || (s.clock - s.atom_ts > s.max_age),
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SensorState, mut broken: Vec<verify.FailureId>) {
+        if s.breach_sig {
+            broken.push(verify.FailureId.invariant("sense", verify.FailureKind.Custom("unverified_atom")))
+        }
+        if s.breach_conf {
+            broken.push(verify.FailureId.invariant("sense", verify.FailureKind.Custom("low_confidence_emitted")))
+        }
+        if s.breach_stale {
+            broken.push(verify.FailureId.invariant("sense", verify.FailureKind.Custom("stale_atom_emitted")))
+        }
+    }
+}
+
+test "verify proves sensor gate model and mutation gate catches broken sig and confidence rules" {
+    let sound = verify.spec<SensorModel, SensorState, SensorAct>(SensorModel { mutant: .Sound })
+        .try_explore(.{ name: "jfp_sensor_sound" }).verdict
+    sound.assert_proved()
+
+    let sig_bug = verify.spec<SensorModel, SensorState, SensorAct>(SensorModel { mutant: .SkipSigCheck })
+        .try_explore(.{ name: "jfp_sensor_sig_mutant" }).verdict
+    verify.breaks(
+        "skip_sig_check",
+        sig_bug,
+        op: .Some("sense"),
+        kind: .Some(verify.FailureKind.Custom("unverified_atom")),
+    ).assert_caught()
+
+    let conf_bug = verify.spec<SensorModel, SensorState, SensorAct>(SensorModel { mutant: .SkipConfidenceGate })
+        .try_explore(.{ name: "jfp_sensor_conf_mutant" }).verdict
+    verify.breaks(
+        "skip_confidence_gate",
+        conf_bug,
+        op: .Some("sense"),
+        kind: .Some(verify.FailureKind.Custom("low_confidence_emitted")),
+    ).assert_caught()
+}
