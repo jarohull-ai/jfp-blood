@@ -1,5 +1,11 @@
 # jfp-blood
 
+[![CI](https://github.com/jarohull-ai/jfp-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/jarohull-ai/jfp-blood/actions/workflows/ci.yml)
+[![Blood](https://img.shields.io/badge/Blood-v0.0.26-c41e3a?style=flat-square)](https://github.com/anomalyco/blood)
+[![Rust](https://img.shields.io/badge/Rust-openat2%20%2B%20Ed25519-dea584?style=flat-square&logo=rust&logoColor=white)](rust-sink/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Status](https://img.shields.io/badge/status-experimental%20pre--alpha-orange?style=flat-square)](#the-story-why-this-exists)
+
 **Capability-gated AI agent governance, signed perception atoms, and `openat2`-confined filesystem access — built as a live experiment in the [Blood](https://github.com/anomalyco/blood) programming language with a trusted Rust core.**
 
 > **Experimental / Pre-alpha:** Blood itself is early pre-alpha (`v0.0.26`) with no backward compatibility before 1.0. This repository is a working, tested architecture experiment — not a drop-in production security product.
